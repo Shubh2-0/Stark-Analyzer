@@ -1,0 +1,29 @@
+{
+    "folders": [
+        {
+            "name": "⚙️ Backend (Spring Boot)",
+            "path": "backend"
+        },
+        {
+            "name": "🎨 Frontend (Next.js)",
+            "path": "frontend"
+        }
+    ],
+    "settings": {
+        "java.configuration.updateBuildConfiguration": "automatic",
+        "java.compile.nullAnalysis.mode": "automatic",
+        "java.maven.downloadSources": true,
+        "[java]": {
+            "editor.defaultFormatter": "redhat.java"
+        }
+    },
+    "extensions": {
+        "recommendations": [
+            "vscjava.vscode-java-pack",
+            "vmware.vscode-spring-boot",
+            "MicroProfile-Community.vscode-microprofile-pack",
+            "dbaeumer.vscode-eslint",
+            "esbenp.prettier-vscode"
+        ]
+    }
+}
