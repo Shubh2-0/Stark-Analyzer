@@ -9,6 +9,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
+import org.springframework.data.redis.core.RedisTemplate;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
@@ -38,10 +39,13 @@ import java.io.InputStream;
 @Slf4j
 public class CompanyProfileService {
 
+    private static final String REDIS_SECTOR_KEY_PREFIX = "stark:sector:";
+
     private final OverviewCacheRepository overviewCacheRepository;
     private final WebClient webClient;
     private final YahooPriceService yahooPriceService;
     private final ObjectMapper objectMapper;
+    private final RedisTemplate<String, Object> redisTemplate;
 
     private final Map<String, String> ramSectorCache = new ConcurrentHashMap<>();
 
@@ -65,10 +69,10 @@ public class CompanyProfileService {
     }
 
     /**
-     * Mission 1: Returns the company sector using the Immortal Sector cache.
+     * Mission 1: Returns the company sector using Distributed Redis Cache + Local Fallback.
      *
-     * Cache-first: If Firestore has a valid sector, return it without any API call.
-     * Write-through: If FMP returns data, persist it immediately for all future calls.
+     * Cache-first: If Redis / RAM has a valid sector, return it immediately.
+     * Write-through: If FMP returns data, persist it immediately in Redis & RAM.
      * Fail-safe: Returns 'Unknown Sector' on total failure — no exceptions propagate.
      *
      * @param ticker Stock symbol (used as Firestore document ID)
@@ -78,10 +82,25 @@ public class CompanyProfileService {
         // Mission 3: Ticker Consistency (BRK.B -> BRK-B)
         String normalizedTicker = ticker != null ? ticker.replace('.', '-') : "";
 
-        // Step 0: Check RAM Cache (Mission 1)
+        // Step 0: Check Distributed Redis Cache with local fallback
+        try {
+            Object redisSector = redisTemplate.opsForValue().get(REDIS_SECTOR_KEY_PREFIX + normalizedTicker);
+            if (redisSector != null) {
+                log.info("[STARK-PROFILE] ⚡ REDIS HIT for sector of {}: '{}'", normalizedTicker, redisSector);
+                return Mono.just(redisSector.toString());
+            }
+        } catch (Exception e) {
+            log.warn("[STARK-PROFILE] Redis lookup failed for {}: {}. Falling back to RAM cache.", normalizedTicker, e.getMessage());
+        }
+
         if (ramSectorCache.containsKey(normalizedTicker)) {
-            log.info("[STARK-PROFILE] ⚡ RAM HIT for sector of {}: '{}'", normalizedTicker, ramSectorCache.get(normalizedTicker));
-            return Mono.just(ramSectorCache.get(normalizedTicker));
+            String sector = ramSectorCache.get(normalizedTicker);
+            log.info("[STARK-PROFILE] ⚡ RAM HIT for sector of {}: '{}'", normalizedTicker, sector);
+            // Write through to Redis for other cluster nodes
+            try {
+                redisTemplate.opsForValue().set(REDIS_SECTOR_KEY_PREFIX + normalizedTicker, sector);
+            } catch (Exception ignored) {}
+            return Mono.just(sector);
         }
 
         return overviewCacheRepository.findById(normalizedTicker)

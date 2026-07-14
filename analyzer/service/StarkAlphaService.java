@@ -21,9 +21,17 @@ import java.util.concurrent.ConcurrentHashMap;
  *  - getEcosystemBonus(): O(1) cache lookup + Bear's Veto (Margin Survival check).
  *  - calculateSpdo(): SPDO oscillator with FCF veto.
  */
+import lombok.RequiredArgsConstructor;
+import org.springframework.data.redis.core.RedisTemplate;
+
 @Service
+@RequiredArgsConstructor
 @Slf4j
 public class StarkAlphaService {
+
+    private static final String REDIS_PEARSON_KEY_PREFIX = "stark:pearson:";
+
+    private final RedisTemplate<String, Object> redisTemplate;
 
     // -------------------------------------------------------------------------
     // STATE: Ring buffers for SPDO (per-ticker, intraday)
@@ -152,13 +160,19 @@ public class StarkAlphaService {
                         pearsonMatrixCache
                                 .computeIfAbsent(leader, k -> new ConcurrentHashMap<>())
                                 .put(supplier, pearsonR);
+                        try {
+                            redisTemplate.opsForHash().put(REDIS_PEARSON_KEY_PREFIX + leader, supplier, pearsonR);
+                        } catch (Exception ignored) {}
                         cached++;
-                        log.info("[STARK-PEARSON] High correlation stored: {} ↔ {} | r={:.4f}",
+                        log.info("[STARK-PEARSON] High correlation stored in Distributed Redis + RAM: {} ↔ {} | r={:.4f}",
                                 leader, supplier, pearsonR);
                     } else {
                         // Remove stale entry if it existed and correlation dropped below threshold
                         Map<String, Double> leaderMap = pearsonMatrixCache.get(leader);
                         if (leaderMap != null) leaderMap.remove(supplier);
+                        try {
+                            redisTemplate.opsForHash().delete(REDIS_PEARSON_KEY_PREFIX + leader, supplier);
+                        } catch (Exception ignored) {}
                         log.debug("[STARK-PEARSON] Low correlation skipped: {} ↔ {} | r={:.4f}",
                                 leader, supplier, pearsonR);
                     }
@@ -248,14 +262,26 @@ public class StarkAlphaService {
     public double getEcosystemBonus(String leaderTicker, String supplierTicker,
                                      double supplierOpMargin, double sectorAvgMargin) {
 
-        // --- Mission 2: O(1) Pearson cache lookup ---
+        // --- Mission 2: O(1) Pearson cache lookup with Distributed Redis fallback ---
         Map<String, Double> leaderCorrelations = pearsonMatrixCache.get(leaderTicker);
-        if (leaderCorrelations == null) {
-            log.debug("[STARK-ECOSYSTEM] No Pearson data for leader {}. Matrix may not be built yet.", leaderTicker);
-            return 0.0;
+        Double pearsonR = null;
+
+        if (leaderCorrelations != null) {
+            pearsonR = leaderCorrelations.get(supplierTicker);
         }
 
-        Double pearsonR = leaderCorrelations.get(supplierTicker);
+        if (pearsonR == null) {
+            try {
+                Object redisVal = redisTemplate.opsForHash().get(REDIS_PEARSON_KEY_PREFIX + leaderTicker, supplierTicker);
+                if (redisVal instanceof Number) {
+                    pearsonR = ((Number) redisVal).doubleValue();
+                    log.info("[STARK-ECOSYSTEM] ⚡ REDIS HIT for correlation {} ↔ {}: r={:.4f}", leaderTicker, supplierTicker, pearsonR);
+                }
+            } catch (Exception e) {
+                log.warn("[STARK-ECOSYSTEM] Redis lookup failed for {} ↔ {}: {}", leaderTicker, supplierTicker, e.getMessage());
+            }
+        }
+
         if (pearsonR == null || pearsonR < CORRELATION_THRESHOLD) {
             log.debug("[STARK-ECOSYSTEM] Correlation {} ↔ {} below threshold ({}).",
                     leaderTicker, supplierTicker, CORRELATION_THRESHOLD);

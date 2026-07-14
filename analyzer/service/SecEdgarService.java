@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
@@ -32,14 +33,17 @@ import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 public class SecEdgarService {
 
+    private static final String REDIS_CIK_KEY_PREFIX = "stark:cik:";
+
     private final WebClient webClient;
     private final ObjectMapper objectMapper;
     private final SecDataRepository secDataRepository;
+    private final RedisTemplate<String, Object> redisTemplate;
 
     // Mission 3: In-memory CIK map — loaded once at startup, O(1) lookup thereafter.
     private final ConcurrentHashMap<String, String> cikMap = new ConcurrentHashMap<>();
 
-    public SecEdgarService(WebClient.Builder webClientBuilder, ObjectMapper objectMapper, SecDataRepository secDataRepository) {
+    public SecEdgarService(WebClient.Builder webClientBuilder, ObjectMapper objectMapper, SecDataRepository secDataRepository, RedisTemplate<String, Object> redisTemplate) {
         this.webClient = webClientBuilder
                 .defaultHeader("User-Agent", "StarkAnalyzer admin@starkanalyzer.local")
                 .exchangeStrategies(org.springframework.web.reactive.function.client.ExchangeStrategies.builder()
@@ -48,11 +52,12 @@ public class SecEdgarService {
                 .build();
         this.objectMapper = objectMapper;
         this.secDataRepository = secDataRepository;
+        this.redisTemplate = redisTemplate;
     }
 
     /**
      * Mission 3: Download the SEC ticker→CIK mapping ONCE at startup.
-     * Stored in RAM (ConcurrentHashMap) for O(1) lookups on all subsequent requests.
+     * Stored in Distributed Redis + RAM (ConcurrentHashMap) for O(1) lookups on all subsequent requests.
      */
     @PostConstruct
     public void loadCikMap() {
@@ -73,10 +78,13 @@ public class SecEdgarService {
                             if (!ticker.isEmpty() && !cikRaw.isEmpty()) {
                                 String paddedCik = String.format("%010d", Long.parseLong(cikRaw));
                                 cikMap.put(ticker, paddedCik);
+                                try {
+                                    redisTemplate.opsForValue().set(REDIS_CIK_KEY_PREFIX + ticker, paddedCik);
+                                } catch (Exception ignored) {}
                                 count++;
                             }
                         }
-                        log.info("[STARK-EDGAR] CIK map loaded successfully. {} tickers indexed in RAM.", count);
+                        log.info("[STARK-EDGAR] CIK map loaded successfully. {} tickers indexed in Distributed Redis + RAM.", count);
                     } catch (Exception e) {
                         log.error("[STARK-EDGAR-BOOTSTRAP] Failed to parse CIK map: {}", e.getMessage());
                     }
@@ -121,10 +129,24 @@ public class SecEdgarService {
     }
 
     private Mono<Map<String, Double>> fetchFromSec(String ticker, LocalDate targetDate, String cacheKey) {
-        // Mission 3: O(1) lookup from in-memory CIK map — no network call
-        String cik = cikMap.get(ticker.toUpperCase());
+        // Mission 3: O(1) lookup from Distributed Redis Cache with local RAM fallback
+        String uppercaseTicker = ticker.toUpperCase();
+        String cik = null;
+        try {
+            Object redisCik = redisTemplate.opsForValue().get(REDIS_CIK_KEY_PREFIX + uppercaseTicker);
+            if (redisCik != null) {
+                cik = redisCik.toString();
+            }
+        } catch (Exception e) {
+            log.warn("[STARK-EDGAR] Redis lookup failed for CIK {}: {}. Falling back to RAM map.", uppercaseTicker, e.getMessage());
+        }
+
         if (cik == null) {
-            log.warn("[STARK-EDGAR] CIK not found in RAM map for {}. CIK map may still be loading.", ticker);
+            cik = cikMap.get(uppercaseTicker);
+        }
+
+        if (cik == null) {
+            log.warn("[STARK-EDGAR] CIK not found in Redis/RAM map for {}. CIK map may still be loading.", ticker);
             return Mono.just(Map.of());
         }
 
