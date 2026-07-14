@@ -1,11 +1,11 @@
 {
     "folders": [
         {
-            "name": "⚙️ Backend (Spring Boot)",
+            "name": "Backend (Spring Boot)",
             "path": "backend"
         },
         {
-            "name": "🎨 Frontend (Next.js)",
+            "name": "Frontend (Next.js)",
             "path": "frontend"
         }
     ],
